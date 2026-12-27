@@ -4,11 +4,833 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: "optional direct IPA link"
+        description: "Optional direct URL to an IPA file"
+        type: string
         required: false
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ldid
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          git clone --recursive --depth 1 https://github.com/theos/theos "$HOME/theos"
+          git clone --depth 1 https://github.com/theos/sdks "$HOME/sdks-tmp"
+          mkdir -p "$HOME/theos/sdks"
+          shopt -s nullglob
+          archives=("$HOME"/sdks-tmp/*.tar.xz)
+          if (( ${#archives[@]} == 0 )); then
+            echo "No .tar.xz SDK archives were found in the Theos SDK repository." >&2
+            exit 1
+          fi
+          for archive in "${archives[@]}"; do
+            tar -xJf "$archive" -C "$HOME/theos/sdks"
+          done
+
+      - name: Write source
+        run: |
+          mkdir -p executor/src tools dist input
+
+          cat > tools/macho.py <<'PYEOF'
+          import struct
+          MH = 0xFEEDFACF
+          FAT = 0xCAFEBABE
+          FAT64 = 0xCAFEBABF
+          SEG = 0x19
+          LD = 0x0C
+          ARM = 0x0100000C
+
+          class Err(Exception):
+              pass
+
+          def u32(b, o):
+              return struct.unpack_from("<I", b, o)[0]
+
+          def slice_off(d):
+              if len(d) < 8:
+                  raise Err("file is too small")
+              magic = struct.unpack_from(">I", d, 0)[0]
+              if magic not in (FAT, FAT64):
+                  if u32(d, 0) != MH:
+                      raise Err("not a supported 64-bit Mach-O")
+                  return 0
+
+              count = struct.unpack_from(">I", d, 4)[0]
+              entry_size = 32 if magic == FAT64 else 20
+              if 8 + count * entry_size > len(d):
+                  raise Err("truncated universal Mach-O header")
+
+              for i in range(count):
+                  off = 8 + i * entry_size
+                  cpu_type = struct.unpack_from(">I", d, off)[0]
+                  if cpu_type == ARM:
+                      slice_offset = (struct.unpack_from(">Q", d, off + 8)[0]
+                                      if magic == FAT64
+                                      else struct.unpack_from(">I", d, off + 8)[0])
+                      if slice_offset + 32 > len(d):
+                          raise Err("arm64 slice offset is outside the file")
+                      return slice_offset
+              raise Err("no arm64 slice")
+
+          def hdr(b, base):
+              if base < 0 or base + 32 > len(b) or u32(b, base) != MH:
+                  raise Err("not a valid 64-bit Mach-O header")
+              if u32(b, base + 12) != 2:
+                  raise Err("Mach-O slice is not MH_EXECUTE")
+              ncmds = u32(b, base + 16)
+              sizeofcmds = u32(b, base + 20)
+              if sizeofcmds > len(b) - (base + 32):
+                  raise Err("load-command area extends beyond the file")
+              return ncmds, sizeofcmds
+
+          def walk(b, base, n, size):
+              o = base + 32
+              end = o + size
+              for _ in range(n):
+                  if o + 8 > end:
+                      raise Err("truncated load command")
+                  c = u32(b, o)
+                  cmd_size = u32(b, o + 4)
+                  if cmd_size < 8 or o + cmd_size > end:
+                      raise Err("invalid load-command size")
+                  yield o, c, cmd_size
+                  o += cmd_size
+              if o != end:
+                  raise Err("load-command size does not match header")
+
+          def dylibs(b, base):
+              n, size = hdr(b, base)
+              out = []
+              for o, c, s in walk(b, base, n, size):
+                  if c != LD:
+                      continue
+                  no = u32(b, o + 8)
+                  if no < 24 or no >= s:
+                      raise Err("invalid dylib-name offset")
+                  out.append(bytes(b[o + no:o + s]).split(b"\0", 1)[0].decode("utf-8", "replace"))
+              return out
+
+          def first_sect(b, base, n, size):
+              f = None
+              for o, c, s in walk(b, base, n, size):
+                  if c != SEG:
+                      continue
+                  if s < 72:
+                      raise Err("truncated 64-bit segment command")
+                  count = u32(b, o + 64)
+                  if 72 + count * 80 > s:
+                      raise Err("truncated section table")
+                  for i in range(count):
+                      off = u32(b, o + 72 + i * 80 + 48)
+                      if off and (f is None or off < f):
+                          f = off
+              return f
+
+          def add(b, base, path):
+              n, size = hdr(b, base)
+              end = base + 32 + size
+              first = first_sect(b, base, n, size)
+              if first is None:
+                  raise Err("cannot safely locate section data for load-command insertion")
+              slack = first - (32 + size)
+              raw = path.encode("utf-8") + b"\0"
+              cs = (24 + len(raw) + 7) & ~7
+              if slack < 0 or cs > slack:
+                  raise Err("header padding too small: need %d have %d" % (cs, slack))
+              if end + cs > len(b):
+                  raise Err("load-command insertion would exceed file bounds")
+              cmd = bytearray(cs)
+              struct.pack_into("<IIIIII", cmd, 0, LD, cs, 24, 0, 0x10000, 0x10000)
+              cmd[24:24 + len(raw)] = raw
+              b[end:end + cs] = cmd
+              struct.pack_into("<II", b, base + 16, n + 1, size + cs)
+          PYEOF
+
+          cat > tools/inject.py <<'PYEOF'
+          import os
+          import plistlib
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+          import macho
+
+          NAME = "RokoriExecutor.dylib"
+          INSTALL = "@executable_path/Frameworks/" + NAME
+
+          def log(level, message):
+              print(f"[{level}] {message}", flush=True)
+
+          def run_checked(args, **kwargs):
+              return subprocess.run(args, check=True, **kwargs)
+
+          def sign(path):
+              for tool, args in (
+                  ("ldid", ["-S"]),
+                  ("codesign", ["--force", "--sign", "-"]),
+              ):
+                  executable = shutil.which(tool)
+                  if not executable:
+                      continue
+                  result = subprocess.run(
+                      [executable, *args, str(path)],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if result.returncode == 0:
+                      return tool
+                  log("!", f"{tool} could not sign {path.name}: {result.stderr.strip()}")
+              raise RuntimeError(f"No available signing tool could sign {path}")
+
+          def main():
+              if len(sys.argv) != 4:
+                  raise SystemExit("usage: inject.py INPUT.ipa INPUT.dylib OUTPUT.ipa")
+
+              ipa = Path(sys.argv[1]).expanduser().resolve()
+              dylib = Path(sys.argv[2]).expanduser().resolve()
+              output = Path(sys.argv[3]).expanduser().resolve()
+              if not ipa.is_file():
+                  raise SystemExit(f"IPA not found: {ipa}")
+              if not dylib.is_file():
+                  raise SystemExit(f"dylib not found: {dylib}")
+              output.parent.mkdir(parents=True, exist_ok=True)
+
+              with tempfile.TemporaryDirectory(prefix="rokori-patch-") as temporary:
+                  work = Path(temporary)
+                  run_checked(["unzip", "-q", "-o", str(ipa), "-d", str(work)])
+
+                  payload = work / "Payload"
+                  if not payload.is_dir():
+                      raise RuntimeError("IPA does not contain a Payload directory")
+                  apps = [p for p in payload.iterdir() if p.is_dir() and p.suffix == ".app"]
+                  if len(apps) != 1:
+                      raise RuntimeError(f"expected exactly one .app in Payload, found {len(apps)}")
+
+                  app = apps[0]
+                  info_path = app / "Info.plist"
+                  if not info_path.is_file():
+                      raise RuntimeError("app is missing Info.plist")
+                  info = plistlib.loads(info_path.read_bytes())
+                  executable_name = info.get("CFBundleExecutable")
+                  if not isinstance(executable_name, str) or not executable_name:
+                      raise RuntimeError("Info.plist has no valid CFBundleExecutable")
+                  executable = app / executable_name
+                  if not executable.is_file() or app not in executable.resolve().parents:
+                      raise RuntimeError("CFBundleExecutable points outside the app or does not exist")
+
+                  log("+", f"app={app.name} executable={executable_name}")
+                  bundle_id = info.get("CFBundleIdentifier")
+                  if isinstance(bundle_id, str) and bundle_id and not bundle_id.endswith(".ex"):
+                      info["CFBundleIdentifier"] = bundle_id + ".ex"
+                      log("+", f"bundle identifier -> {info['CFBundleIdentifier']}")
+
+                  binary = bytearray(executable.read_bytes())
+                  slice_base = macho.slice_off(binary)
+                  existing = macho.dylibs(binary, slice_base)
+                  if INSTALL not in existing:
+                      macho.add(binary, slice_base, INSTALL)
+                      executable.write_bytes(binary)
+                      log("+", "load-command table updated")
+                  else:
+                      log("=", "load command already exists; not adding a duplicate")
+
+                  frameworks = app / "Frameworks"
+                  frameworks.mkdir(exist_ok=True)
+                  destination = frameworks / NAME
+                  shutil.copy2(dylib, destination)
+                  os.chmod(destination, 0o755)
+                  log("+", "dylib copied into Frameworks")
+
+                  info["UIFileSharingEnabled"] = True
+                  info["LSSupportsOpeningDocumentsInPlace"] = True
+                  for key in ("CFBundleDisplayName", "CFBundleName"):
+                      value = info.get(key)
+                      if isinstance(value, str) and value and not value.endswith(" EX"):
+                          info[key] = value + " EX"
+                  info_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+
+                  # Modifying the executable/plist invalidates the original bundle signature.
+                  signature_dir = app / "_CodeSignature"
+                  if signature_dir.exists():
+                      shutil.rmtree(signature_dir)
+
+                  dylib_signer = sign(destination)
+                  executable_signer = sign(executable)
+                  log("+", f"signed dylib with {dylib_signer}; executable with {executable_signer}")
+
+                  if output.exists():
+                      output.unlink()
+                  run_checked(
+                      ["zip", "-q", "-r", "-y", "-X", str(output), "Payload"],
+                      cwd=str(work),
+                  )
+                  log("+", f"wrote {output}")
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, macho.Err) as exc:
+                  raise SystemExit(f"error: {exc}")
+          PYEOF
+
+          cat > executor/Makefile <<'MKEOF'
+          export TARGET = iphone:clang:latest:13.0
+          export ARCHS = arm64
+          LIBRARY_NAME = RokoriExecutor
+          RokoriExecutor_FILES = src/executor.mm
+          RokoriExecutor_CFLAGS = -fobjc-arc -std=c++17
+          RokoriExecutor_LDFLAGS = -undefined dynamic_lookup -install_name @executable_path/Frameworks/RokoriExecutor.dylib
+          RokoriExecutor_FRAMEWORKS = UIKit Foundation
+          include $(THEOS)/makefiles/common.mk
+          include $(THEOS_MAKE_PATH)/library.mk
+          MKEOF
+
+          cat > executor/src/executor.mm <<'MMEOF'
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #import <dlfcn.h>
+          #import <mach/mach.h>
+          #import <sys/mman.h>
+          #import <libkern/OSCacheControl.h>
+          #import <pthread.h>
+          #import <atomic>
+
+          typedef struct lua_State lua_State;
+          typedef int (*lua_CFunction)(lua_State *);
+
+          static lua_State *(*p_newthread)(lua_State *);
+          static int (*p_loadbuffer)(lua_State *, const char *, size_t, const char *);
+          static int (*p_luau_load)(lua_State *, const char *, const char *, size_t, int);
+          static int (*p_pcall)(lua_State *, int, int, int);
+          static const char *(*p_tolstring)(lua_State *, int, size_t *);
+          static void (*p_pushcclosure)(lua_State *, lua_CFunction, int);
+          static void (*p_pushlstring)(lua_State *, const char *, size_t);
+          static void (*p_pushboolean)(lua_State *, int);
+          static void (*p_setfield)(lua_State *, int, const char *);
+
+          static std::atomic<lua_State *> g_L{nullptr};
+          static std::atomic<bool> g_busy{false};
+          static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+          static NSMutableArray *g_q;
+          static NSMutableArray *g_log;
+
+          static void pump(void);
+
+          static void logf_(NSString *f, ...) {
+              va_list a;
+              va_start(a, f);
+              NSString *s = [[NSString alloc] initWithFormat:f arguments:a];
+              va_end(a);
+              pthread_mutex_lock(&g_lock);
+              if (!g_log) g_log = [NSMutableArray array];
+              [g_log addObject:s];
+              pthread_mutex_unlock(&g_lock);
+              NSLog(@"[EX] %@", s);
+          }
+
+          // ---------------- hook engine ----------------
+          typedef struct {
+              void *target;
+              uint8_t *tramp;
+              uint32_t saved[16];
+              size_t n;
+              int ok;
+          } Hook;
+
+          static Hook g_loadHook, g_tickHook;
+
+          static inline int64_t sext(uint64_t v, int b) {
+              return (int64_t)(v << (64 - b)) >> (64 - b);
+          }
+
+          static uint8_t *alloc_near(void *t) {
+              vm_address_t a = 0;
+              if (vm_allocate(mach_task_self(), &a, 0x4000, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+                  return NULL;
+              vm_protect(mach_task_self(), a, 0x4000, false,
+                         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+              return (uint8_t *)a;
+          }
+
+          static void rwx(void *p, size_t len) {
+              vm_address_t pg = (vm_address_t)p & ~0xFFFULL;
+              vm_protect(mach_task_self(), pg, ((vm_address_t)p + len) - pg, false,
+                         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+          }
+
+          static int emit_abs(uint32_t **o, void *dst) {
+              uint32_t *p = *o;
+              p[0] = 0x58000050;
+              p[1] = 0xD61F0200;
+              *(uint64_t *)&p[2] = (uint64_t)dst;
+              *o = p + 4;
+              return 4;
+          }
+
+          static int reloc(uint32_t **o, uint32_t in, uintptr_t sp, uintptr_t dp) {
+              uint32_t *p = *o;
+              if ((in & 0x9F000000) == 0x90000000) {
+                  uint64_t lo = (in >> 29) & 3, hi = (in >> 5) & 0x7FFFF;
+                  uintptr_t t = (sp & ~0xFFFULL) + (sext((hi << 2) | lo, 21) << 12);
+                  int64_t d = (int64_t)t - (int64_t)(dp & ~0xFFFULL);
+                  if (d < -(1LL << 32) || d > (1LL << 32)) return 0;
+                  int64_t pg = d >> 12;
+                  *p = (in & 0x9F00001F) | ((uint32_t)(pg & 3) << 29) |
+                       ((uint32_t)((pg >> 2) & 0x7FFFF) << 5);
+                  *o = p + 1;
+                  return 1;
+              }
+              if ((in & 0x7C000000) == 0x14000000) {
+                  uintptr_t t = sp + (sext(in & 0x3FFFFFF, 26) << 2);
+                  int64_t d = (int64_t)t - (int64_t)dp;
+                  if (d >= -(1LL << 27) && d < (1LL << 27)) {
+                      *p = (in & 0xFC000000) | (uint32_t)((d >> 2) & 0x3FFFFFF);
+                      *o = p + 1;
+                      return 1;
+                  }
+                  return emit_abs(o, (void *)t);
+              }
+              if ((in & 0xFF000010) == 0x54000000) {
+                  uintptr_t t = sp + (sext((in >> 5) & 0x7FFFF, 19) << 2);
+                  int64_t d = (int64_t)t - (int64_t)dp;
+                  if (d >= -(1LL << 20) && d < (1LL << 20)) {
+                      *p = (in & 0xFF00000F) | ((uint32_t)((d >> 2) & 0x7FFFF) << 5);
+                      *o = p + 1;
+                      return 1;
+                  }
+                  p[0] = 0x54000000 | ((in & 0xF) ^ 1) | (20 << 5);
+                  *o = p + 1;
+                  return 1 + emit_abs(o, (void *)t);
+              }
+              if ((in & 0x7E000000) == 0x34000000) {
+                  uintptr_t t = sp + (sext((in >> 5) & 0x7FFFF, 19) << 2);
+                  int64_t d = (int64_t)t - (int64_t)dp;
+                  if (d >= -(1LL << 20) && d < (1LL << 20)) {
+                      *p = (in & 0xFF00001F) | ((uint32_t)((d >> 2) & 0x7FFFF) << 5);
+                      *o = p + 1;
+                      return 1;
+                  }
+                  *p = (in ^ 0x01000000) | (20 << 5);
+                  *o = p + 1;
+                  return 1 + emit_abs(o, (void *)t);
+              }
+              if ((in & 0x7E000000) == 0x36000000) {
+                  uintptr_t t = sp + (sext((in >> 5) & 0x3FFF, 14) << 2);
+                  int64_t d = (int64_t)t - (int64_t)dp;
+                  if (d >= -(1LL << 15) && d < (1LL << 15)) {
+                      *p = (in & 0xFFF8001F) | ((uint32_t)((d >> 2) & 0x3FFF) << 5);
+                      *o = p + 1;
+                      return 1;
+                  }
+                  *p = (in ^ 0x01000000) | (20 << 5);
+                  *o = p + 1;
+                  return 1 + emit_abs(o, (void *)t);
+              }
+              if ((in & 0x3B000000) == 0x18000000) {
+                  uintptr_t t = sp + (sext((in >> 5) & 0x7FFFF, 19) << 2);
+                  int rt = in & 0x1F;
+                  p[0] = 0x58000000 | (8u << 5) | 16;
+                  p[1] = 0xF9400000 | (16 << 5) | (uint32_t)rt;
+                  *(uint64_t *)&p[2] = (uint64_t)t;
+                  *o = p + 4;
+                  return 4;
+              }
+              *p = in;
+              *o = p + 1;
+              return 1;
+          }
+
+          static int install(Hook *h, void *target, void *repl) {
+              if (!target || !repl) return -1;
+              h->target = target;
+              h->tramp = alloc_near(target);
+              if (!h->tramp) return -1;
+              uint32_t *s = (uint32_t *)target, *o = (uint32_t *)h->tramp;
+              size_t bytes = 0;
+              while (bytes < 16 && h->n < 8) {
+                  uint32_t in = s[h->n];
+                  if (!reloc(&o, in, (uintptr_t)s + h->n * 4,
+                             (uintptr_t)h->tramp + (o - (uint32_t *)h->tramp) * 4)) {
+                      logf_(@"[hook] bad prologue %08x", in);
+                      return -1;
+                  }
+                  h->saved[h->n++] = in;
+                  bytes += 4;
+              }
+              emit_abs(&o, (void *)((uintptr_t)target + h->n * 4));
+              rwx(h->tramp, 0x4000);
+              sys_icache_invalidate(h->tramp, 0x4000);
+              rwx(target, 16);
+              uint32_t *pt = (uint32_t *)target;
+              pt[0] = 0x58000050;
+              pt[1] = 0xD61F0200;
+              *(uint64_t *)&pt[2] = (uint64_t)repl;
+              sys_icache_invalidate(target, 16);
+              h->ok = 1;
+              return 0;
+          }
+
+          // ---------------- execution ----------------
+          static void on_load(lua_State *L, const char *c, const char *d, size_t n) {
+              if (L && !g_L.load()) g_L.store(L);
+              pump();
+          }
+
+          static void on_tick(lua_State *L) {
+              if (L && !g_L.load()) g_L.store(L);
+              pump();
+          }
+
+          static int load_shim(lua_State *L, const char *c, const char *d, size_t n) {
+              on_load(L, c, d, n);
+              __asm__ volatile("ldr x16, [%0]\n br x16\n" :: "r"(&g_loadHook.tramp) : "x16");
+              return 0;
+          }
+
+          static int tick_shim(lua_State *L, int a, int b, int c) {
+              on_tick(L);
+              __asm__ volatile("ldr x16, [%0]\n br x16\n" :: "r"(&g_tickHook.tramp) : "x16");
+              return 0;
+          }
+
+          static void pump(void) {
+              if (g_busy.exchange(true)) return;
+              lua_State *L = g_L.load();
+              if (!L) { g_busy.store(false); return; }
+              NSDictionary *job = nil;
+              pthread_mutex_lock(&g_lock);
+              if (g_q.count) {
+                  job = g_q.firstObject;
+                  [g_q removeObjectAtIndex:0];
+              }
+              pthread_mutex_unlock(&g_lock);
+              if (!job) { g_busy.store(false); return; }
+
+              lua_State *T = p_newthread ? p_newthread(L) : L;
+              NSData *src = [job[@"src"] dataUsingEncoding:NSUTF8StringEncoding];
+              int rc = p_loadbuffer ? p_loadbuffer(T, (const char *)src.bytes, src.length,
+                                                  [job[@"name"] UTF8String]) : 1;
+              if (rc != 0) {
+                  size_t n = 0;
+                  const char *e = p_tolstring ? p_tolstring(T, -1, &n) : "?";
+                  logf_(@"[load] %s", e ?: "?");
+                  g_busy.store(false);
+                  return;
+              }
+              rc = p_pcall ? p_pcall(T, 0, 0, 0) : 1;
+              if (rc != 0) {
+                  size_t n = 0;
+                  const char *e = p_tolstring ? p_tolstring(T, -1, &n) : "?";
+                  logf_(@"[error] %s", e ?: "?");
+              } else {
+                  logf_(@"[ok] %@", job[@"name"]);
+              }
+              g_busy.store(false);
+          }
+
+          // ---------------- lua bridge ----------------
+          static NSString *docs(void) {
+              static NSString *p;
+              static dispatch_once_t o;
+              dispatch_once(&o, ^{
+                  p = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)
+                       .firstObject stringByAppendingPathComponent:@"RokoriEx"];
+                  [[NSFileManager defaultManager] createDirectoryAtPath:p
+                      withIntermediateDirectories:YES attributes:nil error:nil];
+              });
+              return p;
+          }
+
+          static void push(lua_State *L, NSString *s) {
+              NSData *d = [(s ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+              if (p_pushlstring) p_pushlstring(L, (const char *)d.bytes, d.length);
+          }
+
+          static NSString *safe_doc_path(const char *raw, size_t length) {
+              if (!raw || length == 0) return nil;
+              NSString *name = [[NSString alloc] initWithBytes:raw
+                                                        length:length
+                                                      encoding:NSUTF8StringEncoding];
+              if (!name || name.length == 0 || [name hasPrefix:@"/"] ||
+                  [name rangeOfString:@"\0"].location != NSNotFound) return nil;
+
+              NSString *base = [docs() stringByStandardizingPath];
+              NSString *path = [[base stringByAppendingPathComponent:name] stringByStandardizingPath];
+              NSString *prefix = [base stringByAppendingString:@"/"];
+              return [path hasPrefix:prefix] ? path : nil;
+          }
+
+          static int l_read(lua_State *L) {
+              size_t length = 0;
+              const char *raw = p_tolstring ? p_tolstring(L, 1, &length) : NULL;
+              NSString *path = safe_doc_path(raw, length);
+              NSString *contents = path ? [NSString stringWithContentsOfFile:path
+                                               encoding:NSUTF8StringEncoding error:nil] : nil;
+              push(L, contents ?: @"");
+              return 1;
+          }
+
+          static int l_write(lua_State *L) {
+              size_t path_length = 0, value_length = 0;
+              const char *raw_path = p_tolstring ? p_tolstring(L, 1, &path_length) : NULL;
+              const char *raw_value = p_tolstring ? p_tolstring(L, 2, &value_length) : NULL;
+              NSString *path = safe_doc_path(raw_path, path_length);
+              NSString *value = raw_value ? [[NSString alloc] initWithBytes:raw_value
+                                                                      length:value_length
+                                                                    encoding:NSUTF8StringEncoding] : nil;
+              BOOL ok = path && value && [value writeToFile:path atomically:YES
+                                                   encoding:NSUTF8StringEncoding error:nil];
+              if (p_pushboolean) p_pushboolean(L, ok);
+              return 1;
+          }
+
+          static int l_clip(lua_State *L) {
+              size_t length = 0;
+              const char *raw = p_tolstring ? p_tolstring(L, 1, &length) : NULL;
+              NSString *value = raw ? [[NSString alloc] initWithBytes:raw
+                                                               length:length
+                                                             encoding:NSUTF8StringEncoding] : nil;
+              if (value) UIPasteboard.generalPasteboard.string = value;
+              return 0;
+          }
+
+          static int l_id(lua_State *L) {
+              push(L, @"RokoriExecutor");
+              return 1;
+          }
+
+          static void bridge(lua_State *L) {
+              if (!p_pushcclosure || !p_setfield) return;
+              struct { const char *n; lua_CFunction f; } t[] = {
+                  {"readfile", l_read}, {"writefile", l_write},
+                  {"setclipboard", l_clip}, {"identifyexecutor", l_id},
+              };
+              for (int i = 0; i < 4; i++) {
+                  p_pushcclosure(L, t[i].f, 0);
+                  p_setfield(L, -2, t[i].n);
+              }
+          }
+
+          // ---------------- ui ----------------
+          @interface Console : UIViewController <UITextViewDelegate>
+          @property UITextView *ed, *out;
+          @property NSTimer *t;
+          @property NSUInteger seen;
+          @end
+
+          @implementation Console
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+              self.view.backgroundColor = [UIColor colorWithWhite:0.07 alpha:1];
+              CGFloat w = self.view.bounds.size.width;
+
+              UITextView *ed = [[UITextView alloc] initWithFrame:CGRectMake(12, 54, w - 24, 220)];
+              ed.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
+              ed.textColor = [UIColor colorWithRed:0.6 green:0.95 blue:0.7 alpha:1];
+              ed.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+              ed.layer.cornerRadius = 10;
+              ed.autocorrectionType = UITextAutocorrectionTypeNo;
+              ed.autocapitalizationType = UITextAutocapitalizationTypeNone;
+              ed.text = @"print('hello')";
+              [self.view addSubview:ed];
+              self.ed = ed;
+
+              UIButton *run = [UIButton buttonWithType:UIButtonTypeSystem];
+              run.frame = CGRectMake(12, 284, 100, 38);
+              [run setTitle:@"Execute" forState:UIControlStateNormal];
+              [run setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+              run.backgroundColor = [UIColor colorWithRed:0.85 green:0.1 blue:0.55 alpha:1];
+              run.layer.cornerRadius = 9;
+              [run addTarget:self action:@selector(go) forControlEvents:UIControlEventTouchUpInside];
+              [self.view addSubview:run];
+
+              UIButton *cl = [UIButton buttonWithType:UIButtonTypeSystem];
+              cl.frame = CGRectMake(w - 90, 284, 80, 38);
+              [cl setTitle:@"Close" forState:UIControlStateNormal];
+              [cl addTarget:self action:@selector(shut) forControlEvents:UIControlEventTouchUpInside];
+              [self.view addSubview:cl];
+
+              UITextView *o = [[UITextView alloc] initWithFrame:
+                  CGRectMake(12, 330, w - 24, self.view.bounds.size.height - 350)];
+              o.backgroundColor = [UIColor colorWithWhite:0.11 alpha:1];
+              o.textColor = [UIColor colorWithWhite:0.85 alpha:1];
+              o.font = ed.font;
+              o.editable = NO;
+              o.layer.cornerRadius = 10;
+              [self.view addSubview:o];
+              self.out = o;
+
+              self.t = [NSTimer scheduledTimerWithTimeInterval:0.3 target:self
+                          selector:@selector(poll) userInfo:nil repeats:YES];
+          }
+          - (void)go {
+              if (!g_L.load()) { [self add:@"no VM yet - join a place"]; return; }
+              pthread_mutex_lock(&g_lock);
+              [g_q addObject:@{@"src": self.ed.text ?: @"", @"name": @"console"}];
+              pthread_mutex_unlock(&g_lock);
+          }
+          - (void)shut { [self.t invalidate]; [self dismissViewControllerAnimated:YES completion:nil]; }
+          - (void)poll {
+              NSArray *l;
+              pthread_mutex_lock(&g_lock);
+              l = [g_log copy];
+              pthread_mutex_unlock(&g_lock);
+              if (l.count < self.seen) self.seen = 0;
+              for (NSUInteger i = self.seen; i < l.count; i++) [self add:l[i]];
+              self.seen = l.count;
+          }
+          - (void)add:(NSString *)s {
+              self.out.text = [self.out.text stringByAppendingFormat:@"%@\n", s];
+          }
+          @end
+
+          @interface Pill : UILabel
+          - (void)rx_tap;
+          - (void)rx_drag:(UIPanGestureRecognizer *)gesture;
+          @end
+
+          static UIWindow *g_win;
+
+          static void install_ui(void) {
+              UIWindowScene *sc = nil;
+              for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+                  if ([candidate isKindOfClass:[UIWindowScene class]] &&
+                      candidate.activationState == UISceneActivationStateForegroundActive) {
+                      sc = (UIWindowScene *)candidate;
+                      break;
+                  }
+              }
+              if (!sc) {
+                  logf_(@"[ui] no foreground window scene is available");
+                  return;
+              }
+              g_win = [[UIWindow alloc] initWithWindowScene:sc];
+              g_win.windowLevel = UIWindowLevelAlert + 1;
+              g_win.backgroundColor = UIColor.clearColor;
+              g_win.rootViewController = [UIViewController new];
+              g_win.rootViewController.view.backgroundColor = UIColor.clearColor;
+              g_win.hidden = NO;
+
+              Pill *pill = [[Pill alloc] initWithFrame:CGRectMake(0, 0, 46, 46)];
+              pill.text = @"EX";
+              pill.font = [UIFont boldSystemFontOfSize:14];
+              pill.textAlignment = NSTextAlignmentCenter;
+              pill.textColor = UIColor.whiteColor;
+              pill.backgroundColor = [UIColor colorWithRed:0.85 green:0.1 blue:0.55 alpha:0.93];
+              pill.layer.cornerRadius = 23;
+              pill.layer.masksToBounds = YES;
+              pill.userInteractionEnabled = YES;
+              pill.center = CGPointMake(40, UIScreen.mainScreen.bounds.size.height * 0.6);
+              [g_win.rootViewController.view addSubview:pill];
+
+              [pill addGestureRecognizer:[[UITapGestureRecognizer alloc]
+                  initWithTarget:pill action:@selector(rx_tap)]];
+
+              UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+                  initWithTarget:pill action:@selector(rx_drag:)];
+              [pill addGestureRecognizer:pan];
+          }
+
+          @implementation Pill
+          - (void)rx_tap {
+              Console *c = [Console new];
+              c.modalPresentationStyle = UIModalPresentationFullScreen;
+              [g_win.rootViewController presentViewController:c animated:YES completion:nil];
+          }
+          - (void)rx_drag:(UIPanGestureRecognizer *)g {
+              CGPoint p = [g translationInView:g.view.superview];
+              self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
+              [g setTranslation:CGPointZero inView:g.view.superview];
+          }
+          @end
+
+          // ---------------- boot ----------------
+          __attribute__((constructor))
+          static void boot(void) {
+              g_q = [NSMutableArray array];
+              g_log = [NSMutableArray array];
+              p_newthread = (void *)dlsym(RTLD_DEFAULT, "lua_newthread");
+              p_loadbuffer = (void *)dlsym(RTLD_DEFAULT, "luaL_loadbuffer");
+              p_luau_load = (void *)dlsym(RTLD_DEFAULT, "luau_load");
+              p_pcall = (void *)dlsym(RTLD_DEFAULT, "lua_pcall");
+              p_tolstring = (void *)dlsym(RTLD_DEFAULT, "lua_tolstring");
+              p_pushcclosure = (void *)dlsym(RTLD_DEFAULT, "lua_pushcclosure");
+              p_pushlstring = (void *)dlsym(RTLD_DEFAULT, "lua_pushlstring");
+              p_pushboolean = (void *)dlsym(RTLD_DEFAULT, "lua_pushboolean");
+              p_setfield = (void *)dlsym(RTLD_DEFAULT, "lua_setfield");
+
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC),
+                             dispatch_get_main_queue(), ^{
+                  logf_(@"RokoriExecutor boot");
+                  if (!p_pcall) logf_(@"[!] no lua_pcall - stripped build");
+                  if (p_loadbuffer) install(&g_loadHook, (void *)p_loadbuffer, (void *)load_shim);
+                  if (p_pcall) install(&g_tickHook, (void *)p_pcall, (void *)tick_shim);
+                  logf_(@"hooks load=%d tick=%d", g_loadHook.ok, g_tickHook.ok);
+                  install_ui();
+              });
+          }
+          MMEOF
+
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C executor TARGET=iphone:clang:latest:13.0 ARCHS=arm64
+          D="$(find executor -type f -name RokoriExecutor.dylib -print -quit)"
+          if [[ -z "$D" ]]; then
+            echo "Theos build completed without producing RokoriExecutor.dylib." >&2
+            exit 1
+          fi
+          file "$D"
+          echo "DYLIB=$D" >> "$GITHUB_ENV"
+
+      - name: Get IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url || '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$IPA_URL" ]]; then
+            curl --fail --location --retry 3 --retry-all-errors \
+              --output input/Rokori.ipa "$IPA_URL"
+          else
+            gh release download ipa --pattern '*.ipa' --dir input
+          fi
+          IPA_PATH="$(find input -maxdepth 1 -type f -name '*.ipa' -print -quit)"
+          if [[ -z "$IPA_PATH" ]]; then
+            echo "No IPA file was downloaded." >&2
+            exit 1
+          fi
+          echo "IPA=$IPA_PATH" >> "$GITHUB_ENV"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 tools/inject.py "$IPA" "$DYLIB" dist/RokoriExecutor.ipa
+          test -s dist/RokoriExecutor.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RokoriExecutor
+          path: dist/RokoriExecutor.ipa
+          if-no-files-found: error
+          retention-days: 7
 
 jobs:
   build:
